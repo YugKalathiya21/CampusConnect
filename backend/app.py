@@ -26,12 +26,16 @@ supabase: Client = create_client(
 def enable_cors(response):
     """Allow browser clients from any origin to call the API."""
     response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type"
     return response
 
 
 def database_error(error):
+    if getattr(error, "code", None) in ("PGRST202", "PGRST204", "42703"):
+        return jsonify({
+            "error": "Supabase schema setup is incomplete. Run backend/migrations/20261230_atomic_event_registration.sql in the Supabase SQL Editor, then restart the Flask API."
+        }), 503
     return jsonify({"error": "Database request failed", "details": str(error)}), 500
 
 
@@ -53,7 +57,9 @@ def index():
 def list_events():
     try:
         result = supabase.table("events").select("*").execute()
-        return jsonify(result.data), 200
+        # Registration count is derived from the existing registrations table.
+        counts = registration_counts([event.get("id") for event in result.data])
+        return jsonify([dict(event, applicant_count=counts.get(str(event.get("id")), 0)) for event in result.data]), 200
     except APIError as error:
         return database_error(error)
 
@@ -70,7 +76,9 @@ def get_event(event_id):
         )
         if not result.data:
             return jsonify({"error": "Event not found"}), 404
-        return jsonify(result.data[0]), 200
+        event = result.data[0]
+        event["applicant_count"] = registration_counts([event_id]).get(str(event_id), 0)
+        return jsonify(event), 200
     except APIError as error:
         return database_error(error)
 
@@ -84,47 +92,125 @@ def create_registration():
         return jsonify({"error": "event_id and user_id are required"}), 400
 
     try:
-        event_result = (
-            supabase.table("events")
-            .select("id, capacity")
-            .eq("id", event_id)
-            .limit(1)
-            .execute()
-        )
-        if not event_result.data:
-            return jsonify({"error": "Event not found"}), 404
-        event = event_result.data[0]
-
-        existing = (
-            supabase.table("registrations")
-            .select("id")
-            .eq("event_id", event_id)
-            .eq("user_id", user_id)
-            .limit(1)
-            .execute()
-        )
-        if existing.data:
-            return jsonify({"error": "User is already registered for this event"}), 409
-
-        if event.get("capacity") is not None:
-            registrations = (
-                supabase.table("registrations")
-                .select("id", count="exact")
-                .eq("event_id", event_id)
-                .execute()
-            )
-            if registrations.count is not None and registrations.count >= event["capacity"]:
-                return jsonify({"error": "Event is full"}), 409
-
-        created = (
-            supabase.table("registrations")
-            .insert({"event_id": event_id, "user_id": user_id})
-            .execute()
-        )
-        return jsonify(created.data[0] if created.data else {}), 201
+        result = supabase.rpc("register_for_event", {"p_event_id": event_id, "p_user_id": user_id}).execute()
+        return jsonify(result.data or {}), 201
     except APIError as error:
         if getattr(error, "code", None) == "23505":
             return jsonify({"error": "User is already registered for this event"}), 409
+        message = str(error)
+        if "Event is full" in message or "registration is closed" in message:
+            return jsonify({"error": message}), 409
+        if "Event not found" in message:
+            return jsonify({"error": message}), 404
+        return database_error(error)
+
+
+def registration_counts(event_ids):
+    """Get live counts in one request; the UI never relies on a stored counter."""
+    ids = [event_id for event_id in event_ids if event_id is not None]
+    if not ids:
+        return {}
+    rows = []
+    offset = 0
+    while True:
+        page = (
+            supabase.table("registrations")
+            .select("event_id")
+            .in_("event_id", ids)
+            .range(offset, offset + 999)
+            .execute()
+            .data
+        )
+        rows.extend(page)
+        if len(page) < 1000:
+            break
+        offset += 1000
+    counts = {}
+    for row in rows:
+        key = str(row.get("event_id"))
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+@app.get("/api/users")
+def list_users():
+    role = request.args.get("role")
+    try:
+        query = supabase.table("users").select("id, email, role")
+        if role in ("student", "organizer"):
+            query = query.eq("role", "attendee" if role == "student" else role)
+        return jsonify(query.execute().data), 200
+    except APIError as error:
+        return database_error(error)
+
+
+@app.post("/api/events")
+def create_event():
+    payload = request.get_json(silent=True) or {}
+    required = ("title", "description", "category", "event_date", "start_time", "end_time", "venue", "capacity", "organizer_id")
+    if any(payload.get(key) in (None, "") for key in required):
+        return jsonify({"error": "All event fields are required"}), 400
+    try:
+        payload["capacity"] = int(payload["capacity"])
+        if payload["capacity"] < 1:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify({"error": "capacity must be a positive whole number"}), 400
+    try:
+        created = supabase.table("events").insert({**payload, "status": "open"}).execute()
+        return jsonify(created.data[0]), 201
+    except APIError as error:
+        return database_error(error)
+
+
+@app.patch("/api/events/<event_id>")
+def update_event(event_id):
+    payload = request.get_json(silent=True) or {}
+    allowed = {"title", "description", "category", "event_date", "start_time", "end_time", "venue", "capacity", "status", "organizer_id", "image_url"}
+    changes = {key: value for key, value in payload.items() if key in allowed}
+    if not changes:
+        return jsonify({"error": "No event fields provided"}), 400
+    if "capacity" in changes:
+        try:
+            changes["capacity"] = int(changes["capacity"])
+            if changes["capacity"] < 1:
+                raise ValueError
+        except (TypeError, ValueError):
+            return jsonify({"error": "capacity must be a positive whole number"}), 400
+    if "status" in changes and changes["status"] not in ("open", "closed"):
+        return jsonify({"error": "status must be open or closed"}), 400
+    try:
+        updated = supabase.table("events").update(changes).eq("id", event_id).execute()
+        if not updated.data:
+            return jsonify({"error": "Event not found"}), 404
+        return jsonify(updated.data[0]), 200
+    except APIError as error:
+        return database_error(error)
+
+
+@app.delete("/api/events/<event_id>")
+def delete_event(event_id):
+    try:
+        deleted = supabase.rpc("delete_event_and_registrations", {"p_event_id": event_id}).execute()
+        if not deleted.data:
+            return jsonify({"error": "Event not found"}), 404
+        return jsonify({"deleted": True}), 200
+    except APIError as error:
+        return database_error(error)
+
+
+@app.delete("/api/registrations")
+def delete_registration():
+    payload = request.get_json(silent=True) or {}
+    event_id, user_id = payload.get("event_id"), payload.get("user_id")
+    if not event_id or not user_id:
+        return jsonify({"error": "event_id and user_id are required"}), 400
+    try:
+        deleted = supabase.table("registrations").delete().eq("event_id", event_id).eq("user_id", user_id).execute()
+        if not deleted.data:
+            return jsonify({"error": "Registration not found"}), 404
+        return jsonify({"deleted": True}), 200
+    except APIError as error:
         return database_error(error)
 
 
@@ -163,7 +249,7 @@ def event_registrations(event_id):
 
         result = (
             supabase.table("registrations")
-            .select("*, users(id, email, role)")
+            .select("*, users(*)")
             .eq("event_id", event_id)
             .execute()
         )
